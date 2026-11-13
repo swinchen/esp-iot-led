@@ -9,14 +9,17 @@
 
 use defmt::{info, warn};
 use embassy_executor::Spawner;
+use embassy_net::{Runner, StackResources};
 use embassy_time::{Duration, Timer};
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
+use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println as _;
 use esp_radio::wifi::AuthenticationMethodConfig::Wpa2Personal;
-use esp_radio::wifi::{ControllerConfig, WifiController};
+use esp_radio::wifi::{ControllerConfig, Interface, WifiController};
 use esp_radio::wifi::sta::StationConfig;
+use static_cell::StaticCell;
 
 extern crate alloc;
 
@@ -56,7 +59,27 @@ async fn main(spawner: Spawner) -> ! {
         esp_radio::wifi::WifiController::new(peripherals.WIFI, wifi_config)
             .expect("Failed to initialize Wi-Fi controller");
     spawner.spawn(connection_task(controller).unwrap());
-    let _wifi_interface = esp_radio::wifi::Interface::station();
+
+    // app + DHCP + DNS
+    const MAX_SOCKETS: usize = 3;
+    let resources = {
+        static RESOURCES: StaticCell<StackResources::<MAX_SOCKETS>> = StaticCell::new();
+        RESOURCES.init(StackResources::new())
+    };
+    let wifi_interface = esp_radio::wifi::Interface::station();
+    let rng = Rng::new();
+    let (stack, runner) = embassy_net::new(
+        wifi_interface,
+        embassy_net::Config::dhcpv4(Default::default()),
+        resources,
+        (rng.random() as u64) << 32 | rng.random() as u64
+    );
+    spawner.spawn(net_task(runner).unwrap());
+
+    stack.wait_config_up().await;
+
+    let address = stack.config_v4().unwrap().address.address();
+    info!("Connect to: {}", address);
 
     loop {
         info!("Hello world!");
@@ -64,6 +87,11 @@ async fn main(spawner: Spawner) -> ! {
     }
 
     // for inspiration have a look at the examples at https://github.com/esp-rs/esp-hal/tree/esp-hal-v1.2.2/examples
+}
+
+#[embassy_executor::task]
+async fn net_task(mut runner: Runner<'static, Interface>) {
+    runner.run().await
 }
 
 #[embassy_executor::task]
