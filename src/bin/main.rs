@@ -19,6 +19,8 @@ use esp_println as _;
 use esp_radio::wifi::AuthenticationMethodConfig::Wpa2Personal;
 use esp_radio::wifi::{ControllerConfig, Interface, WifiController};
 use esp_radio::wifi::sta::StationConfig;
+use picoserve::response::File;
+use picoserve::routing::{get_service, post};
 use static_cell::StaticCell;
 
 extern crate alloc;
@@ -81,12 +83,21 @@ async fn main(spawner: Spawner) -> ! {
     let address = stack.config_v4().unwrap().address.address();
     info!("Connect to: {}", address);
 
-    loop {
-        info!("Hello world!");
-        Timer::after(Duration::from_secs(1)).await;
-    }
+    let app = picoserve::Router::new()
+        .route("/", get_service(File::html(include_str!("../index.html"))))
+        .route("/toggle", post(|| async {
+            info!("Toggling LED");
+            //...
+        }));
 
-    // for inspiration have a look at the examples at https://github.com/esp-rs/esp-hal/tree/esp-hal-v1.2.2/examples
+    let config = &picoserve::Config::const_default();
+    let mut http_buffer = [0; 2048];
+    let mut tcp_rx_buffer = [0; 1536];
+    let mut tcp_tx_buffer = [0; 1536];
+    picoserve::Server::new(&app, config, &mut http_buffer)
+        .listen_and_serve(1, stack, 80, &mut tcp_rx_buffer, &mut tcp_tx_buffer)
+        .await
+        .into_never()
 }
 
 #[embassy_executor::task]
