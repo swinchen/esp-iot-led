@@ -10,20 +10,32 @@
 use defmt::{info, warn};
 use embassy_executor::Spawner;
 use embassy_net::{Runner, StackResources};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer};
 use esp_backtrace as _;
+use esp_hal::Async;
 use esp_hal::clock::CpuClock;
+use esp_hal::rmt::Rmt;
 use esp_hal::rng::Rng;
+use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
+use esp_hal_smartled::{RmtSmartLeds, WS2812B_TIMING, buffer_size, color_order};
 use esp_println as _;
 use esp_radio::wifi::AuthenticationMethodConfig::Wpa2Personal;
 use esp_radio::wifi::{ControllerConfig, Interface, WifiController};
 use esp_radio::wifi::sta::StationConfig;
-use picoserve::response::File;
+use picoserve::response::{File, StatusCode};
 use picoserve::routing::{get_service, post};
+use smart_leds::{RGB8, SmartLedsWriteAsync};
 use static_cell::StaticCell;
 
 extern crate alloc;
+
+static SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+const BUFFER_SIZE: usize = buffer_size::<RGB8>(1);
+type RmtSmartLed = RmtSmartLeds<'static, BUFFER_SIZE, Async, RGB8, color_order::Grb>;
 
 // This creates a default app-descriptor required by the esp-idf bootloader.
 // For more information see: <https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/system/app_image_format.html#application-description>
@@ -47,6 +59,12 @@ async fn main(spawner: Spawner) -> ! {
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
     info!("Embassy initialized!");
+
+    let frequency = Rate::from_mhz(80);
+    let rmt = Rmt::new(peripherals.RMT, frequency).unwrap().into_async();
+    let led =
+        RmtSmartLed::new(WS2812B_TIMING, rmt.channel0, peripherals.GPIO8, frequency).unwrap();
+    spawner.spawn(led_task(led).unwrap());
 
     let ssid = env!("SSID");
     let password = env!("PASSWORD");
@@ -86,8 +104,8 @@ async fn main(spawner: Spawner) -> ! {
     let app = picoserve::Router::new()
         .route("/", get_service(File::html(include_str!("../index.html"))))
         .route("/toggle", post(|| async {
-            info!("Toggling LED");
-            //...
+            SIGNAL.signal(());
+            StatusCode::new(204)
         }));
 
     let config = &picoserve::Config::const_default();
@@ -98,6 +116,20 @@ async fn main(spawner: Spawner) -> ! {
         .listen_and_serve(1, stack, 80, &mut tcp_rx_buffer, &mut tcp_tx_buffer)
         .await
         .into_never()
+}
+
+#[embassy_executor::task]
+async fn led_task(mut led: RmtSmartLed) {
+    let mut led_is_on = false;
+    const LED_OFF: RGB8 = RGB8 { r: 0, g: 0, b: 0 };
+    const LED_ON: RGB8 = RGB8 { r: 0xf7, g: 0x4c, b: 0 };
+    loop {
+        SIGNAL.wait().await;
+        info!("Toggling LED");
+        let color = if led_is_on { LED_OFF } else { LED_ON };
+        led_is_on = !led_is_on;
+        led.write([color].into_iter()).await.ok();
+    }
 }
 
 #[embassy_executor::task]

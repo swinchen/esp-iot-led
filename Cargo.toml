@@ -65,6 +65,9 @@ smoltcp = { version = "0.14.0", default-features = false, features = [
 critical-section = "1.2.0"
 static_cell      = "2.1.1"
 picoserve = { version = "0.20.1", features = ["embassy", "defmt"] }
+esp-hal-smartled = { version = "0.18.0", features = ["esp32c6", "defmt"] }
+smart-leds = "0.4.0"
+embassy-sync = { version = "0.8.0", features = ["defmt"] }
 
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html
