@@ -5,8 +5,9 @@
     reason = "mem::forget is generally not safe to do with esp_hal types, especially those \
     holding buffers for the duration of a data transfer."
 )]
-#![deny(clippy::large_stack_frames)]
+#![deny(clippy::large_unopt_stack_frames)]
 
+use core::num::ParseIntError;
 use defmt::{info, warn};
 use embassy_executor::Spawner;
 use embassy_net::{Runner, StackResources};
@@ -23,8 +24,8 @@ use esp_hal::timer::timg::TimerGroup;
 use esp_hal_smartled::{RmtSmartLeds, WS2812B_TIMING, buffer_size, color_order};
 use esp_println as _;
 use esp_radio::wifi::AuthenticationMethodConfig::Wpa2Personal;
-use esp_radio::wifi::{ControllerConfig, Interface, WifiController};
 use esp_radio::wifi::sta::StationConfig;
+use esp_radio::wifi::{ControllerConfig, Interface, WifiController};
 use picoserve::response::{File, StatusCode};
 use picoserve::routing::{get_service, post};
 use smart_leds::{RGB8, SmartLedsWriteAsync};
@@ -32,7 +33,12 @@ use static_cell::StaticCell;
 
 extern crate alloc;
 
-static SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+enum LedCommand {
+    Toggle(),
+    SetColor(RGB8),
+}
+
+static SIGNAL: Signal<CriticalSectionRawMutex, LedCommand> = Signal::new();
 
 const BUFFER_SIZE: usize = buffer_size::<RGB8>(1);
 type RmtSmartLed = RmtSmartLeds<'static, BUFFER_SIZE, Async, RGB8, color_order::Grb>;
@@ -42,7 +48,7 @@ type RmtSmartLed = RmtSmartLeds<'static, BUFFER_SIZE, Async, RGB8, color_order::
 esp_bootloader_esp_idf::esp_app_desc!();
 
 #[allow(
-    clippy::large_stack_frames,
+    clippy::large_unopt_stack_frames,
     reason = "it's not unusual to allocate larger buffers etc. in main"
 )]
 #[esp_rtos::main]
@@ -62,28 +68,25 @@ async fn main(spawner: Spawner) -> ! {
 
     let frequency = Rate::from_mhz(80);
     let rmt = Rmt::new(peripherals.RMT, frequency).unwrap().into_async();
-    let led =
-        RmtSmartLed::new(WS2812B_TIMING, rmt.channel0, peripherals.GPIO8, frequency).unwrap();
+    let led = RmtSmartLed::new(WS2812B_TIMING, rmt.channel0, peripherals.GPIO8, frequency).unwrap();
     spawner.spawn(led_task(led).unwrap());
 
     let ssid = env!("SSID");
     let password = env!("PASSWORD");
-    let wifi_config = ControllerConfig::default().with_initial_config(
-        esp_radio::wifi::Config::Station(
+    let wifi_config =
+        ControllerConfig::default().with_initial_config(esp_radio::wifi::Config::Station(
             StationConfig::default()
                 .with_ssid(ssid.try_into().unwrap())
-                .with_authentication(Wpa2Personal(password.try_into().unwrap()))
-        )
-    );
-    let controller =
-        esp_radio::wifi::WifiController::new(peripherals.WIFI, wifi_config)
-            .expect("Failed to initialize Wi-Fi controller");
+                .with_authentication(Wpa2Personal(password.try_into().unwrap())),
+        ));
+    let controller = esp_radio::wifi::WifiController::new(peripherals.WIFI, wifi_config)
+        .expect("Failed to initialize Wi-Fi controller");
     spawner.spawn(connection_task(controller).unwrap());
 
     // app + DHCP + DNS
     const MAX_SOCKETS: usize = 3;
     let resources = {
-        static RESOURCES: StaticCell<StackResources::<MAX_SOCKETS>> = StaticCell::new();
+        static RESOURCES: StaticCell<StackResources<MAX_SOCKETS>> = StaticCell::new();
         RESOURCES.init(StackResources::new())
     };
     let wifi_interface = esp_radio::wifi::Interface::station();
@@ -92,7 +95,7 @@ async fn main(spawner: Spawner) -> ! {
         wifi_interface,
         embassy_net::Config::dhcpv4(Default::default()),
         resources,
-        (rng.random() as u64) << 32 | rng.random() as u64
+        (rng.random() as u64) << 32 | rng.random() as u64,
     );
     spawner.spawn(net_task(runner).unwrap());
 
@@ -103,10 +106,21 @@ async fn main(spawner: Spawner) -> ! {
 
     let app = picoserve::Router::new()
         .route("/", get_service(File::html(include_str!("../index.html"))))
-        .route("/toggle", post(|| async {
-            SIGNAL.signal(());
-            StatusCode::new(204)
-        }));
+        .route(
+            "/toggle",
+            post(|| async {
+                SIGNAL.signal(LedCommand::Toggle());
+                StatusCode::new(204)
+            }),
+        )
+        .route(
+            "/color",
+            post(|body: alloc::string::String| async move {
+                let color = parse_color_post(&body).unwrap_or_default();
+                SIGNAL.signal(LedCommand::SetColor(color));
+                StatusCode::new(204)
+            }),
+        );
 
     let config = &picoserve::Config::const_default();
     let mut http_buffer = [0; 2048];
@@ -121,13 +135,28 @@ async fn main(spawner: Spawner) -> ! {
 #[embassy_executor::task]
 async fn led_task(mut led: RmtSmartLed) {
     let mut led_is_on = false;
-    const LED_OFF: RGB8 = RGB8 { r: 0, g: 0, b: 0 };
-    const LED_ON: RGB8 = RGB8 { r: 0xf7, g: 0x4c, b: 0 };
+    const LED_OFF_COLOR: RGB8 = RGB8 { r: 0, g: 0, b: 0 };
+    let mut led_on_color: RGB8 = RGB8 {
+        r: 0xF7,
+        g: 0x4C,
+        b: 0,
+    };
+
     loop {
-        SIGNAL.wait().await;
-        info!("Toggling LED");
-        let color = if led_is_on { LED_OFF } else { LED_ON };
-        led_is_on = !led_is_on;
+        let cmd = SIGNAL.wait().await;
+        match cmd {
+            LedCommand::Toggle() => {
+                info!("Toggling LED");
+                led_is_on = !led_is_on;
+            }
+            LedCommand::SetColor(led_color) => {
+                led_on_color = led_color;
+            }
+        }
+        let color = match led_is_on {
+            true => led_on_color,
+            false => LED_OFF_COLOR,
+        };
         led.write([color].into_iter()).await.ok();
     }
 }
@@ -151,4 +180,14 @@ async fn connection_task(mut controller: WifiController<'static>) {
         }
         Timer::after(Duration::from_secs(2)).await;
     }
+}
+
+fn parse_color_post(body: &str) -> Result<RGB8, ParseIntError> {
+    let body = body.trim_start_matches("color=%23");
+    let v = u32::from_str_radix(body, 16)?;
+    Ok(RGB8 {
+        r: (v >> 16) as u8,
+        g: (v >> 8) as u8,
+        b: v as u8,
+    })
 }

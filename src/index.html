@@ -1,39 +1,135 @@
+
 <!DOCTYPE html>
 <html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
   <style>
     body {
       display: flex;
       justify-content: center;
       align-items: center;
-      height: 100vh;
+      min-height: 100vh;
+      margin: 0;
+      background: #eeeeee;
+      font-family: sans-serif;
+    }
+
+    .container {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 25px;
+      padding: 30px;
+      background: white;
+      border-radius: 20px;
+      box-shadow: 0 4px 15px #0002;
     }
 
     button {
       border: 0;
       border-radius: 20px;
       background-color: #f74c00;
-      font-size: 28px;
+      font-size: 24px;
       font-weight: 800;
       color: #ffffff;
       padding: 20px 40px;
       transition: all 0.2s ease;
-      box-shadow: #a13101 0px 10px 0px 0px;
+      box-shadow: #a13101 0px 8px 0px 0px;
+      cursor: pointer;
     }
 
     button:active {
       box-shadow: #a13101 0px 0px 0px 0px;
-      transform: translateY(10px);
+      transform: translateY(8px);
+    }
+
+    .color-picker {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+
+    input[type="color"] {
+      width: 100px;
+      height: 65px;
+      border: none;
+      background: none;
+      cursor: pointer;
+    }
+
+    input[type="text"] {
+      width: 100px;
+      padding: 10px;
+      font-size: 18px;
+      text-align: center;
+      border: 1px solid #ccc;
+      border-radius: 8px;
+    }
+
+    .color-button {
+      background: #333;
+      box-shadow: #111 0px 6px 0px 0px;
+      font-size: 18px;
+      padding: 14px 25px;
     }
   </style>
 </head>
 
-<!-- mobile safari is.. special. -->
 <body ontouchstart="">
-    <form action="toggle" method="POST">
-        <button>Toggle LED</button>
+  <div class="container">
+
+    <!-- Existing LED toggle -->
+    <form action="/toggle" method="POST">
+      <button type="submit">Toggle LED</button>
     </form>
+
+    <!-- Color selection -->
+    <form action="/color" method="POST" class="color-picker">
+
+      <label for="colorPicker">
+        <strong>LED Color</strong>
+      </label>
+
+      <input
+        type="color"
+        id="colorPicker"
+        name="color"
+        value="#ff0000"
+      >
+
+      <input
+        type="text"
+        id="hexValue"
+        value="#ff0000"
+        maxlength="7"
+        pattern="#[0-9a-fA-F]{6}"
+        aria-label="Hex color"
+      >
+
+      <button type="submit" class="color-button">
+        Set Color
+      </button>
+
+    </form>
+
+  </div>
+
+  <script>
+    const picker = document.getElementById("colorPicker");
+    const hex = document.getElementById("hexValue");
+
+    picker.addEventListener("input", () => {
+      hex.value = picker.value;
+    });
+
+    hex.addEventListener("input", () => {
+      if (/^#[0-9a-fA-F]{6}$/.test(hex.value)) {
+        picker.value = hex.value;
+      }
+    });
+  </script>
 </body>
 </html>

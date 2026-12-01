@@ -48,23 +48,10 @@ esp-radio = { version = "1.0.0-beta.1", features = [
   "unstable",
   "wifi",
 ] }
-smoltcp = { version = "0.14.0", default-features = false, features = [
-  "defmt",
-  "medium-ethernet",
-  "multicast",
-  "proto-dhcpv4",
-  "proto-dns",
-  "proto-ipv4",
-  "socket-dns",
-  "socket-icmp",
-  "socket-raw",
-  "socket-tcp",
-  "socket-udp",
-] }
 
 critical-section = "1.2.0"
 static_cell      = "2.1.1"
-picoserve = { version = "0.20.1", features = ["embassy", "defmt"] }
+picoserve = { version = "0.20.1", features = ["embassy", "defmt", "alloc"] }
 esp-hal-smartled = { version = "0.18.0", features = ["esp32c6", "defmt"] }
 smart-leds = "0.4.0"
 embassy-sync = { version = "0.8.0", features = ["defmt"] }
