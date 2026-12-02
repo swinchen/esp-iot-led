@@ -7,12 +7,12 @@
 )]
 #![deny(clippy::large_unopt_stack_frames)]
 
-use core::num::ParseIntError;
 use defmt::{info, warn};
 use embassy_executor::Spawner;
-use embassy_net::{Runner, StackResources};
+use embassy_futures::select::{Either, select};
+use embassy_net::{Runner, Stack, StackResources};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::signal::Signal;
+use embassy_sync::watch::Watch;
 use embassy_time::{Duration, Timer};
 use esp_backtrace as _;
 use esp_hal::Async;
@@ -26,19 +26,48 @@ use esp_println as _;
 use esp_radio::wifi::AuthenticationMethodConfig::Wpa2Personal;
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{ControllerConfig, Interface, WifiController};
+use picoserve::extract::Form;
+use picoserve::io::Write;
+use picoserve::response::sse::{EventSource, EventStream, EventWriter};
 use picoserve::response::{File, StatusCode};
-use picoserve::routing::{get_service, post};
+use picoserve::routing::{PathRouter, get, get_service, post};
 use smart_leds::{RGB8, SmartLedsWriteAsync};
 use static_cell::StaticCell;
 
 extern crate alloc;
 
-enum LedCommand {
-    Toggle(),
-    SetColor(RGB8),
+/// Number of concurrent HTTP connections (each one is a separate server task).
+const WEB_TASK_POOL_SIZE: usize = 8;
+
+/// HTTP server sockets + DHCP + DNS.
+const MAX_SOCKETS: usize = WEB_TASK_POOL_SIZE + 2;
+
+/// One receiver per possible SSE connection, plus one for the LED task.
+/// Since every SSE stream occupies a server task, receivers can never run out.
+const STATE_RECEIVERS: usize = WEB_TASK_POOL_SIZE + 1;
+
+/// Interval between SSE keepalives; must be well below the 45 s socket timeout.
+const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LedState {
+    on: bool,
+    color: RGB8,
 }
 
-static SIGNAL: Signal<CriticalSectionRawMutex, LedCommand> = Signal::new();
+/// Single source of truth for the LED. HTTP handlers modify it, the LED task
+/// and every SSE stream watch it.
+static STATE: Watch<CriticalSectionRawMutex, LedState, STATE_RECEIVERS> =
+    Watch::new_with(LedState {
+        on: false,
+        color: RGB8 {
+            r: 0xF7,
+            g: 0x4C,
+            b: 0,
+        },
+    });
+
+static SERVER_CONFIG: picoserve::Config = picoserve::Config::const_default();
 
 const BUFFER_SIZE: usize = buffer_size::<RGB8>(1);
 type RmtSmartLed = RmtSmartLeds<'static, BUFFER_SIZE, Async, RGB8, color_order::Grb>;
@@ -83,8 +112,6 @@ async fn main(spawner: Spawner) -> ! {
         .expect("Failed to initialize Wi-Fi controller");
     spawner.spawn(connection_task(controller).unwrap());
 
-    // app + DHCP + DNS
-    const MAX_SOCKETS: usize = 3;
     let resources = {
         static RESOURCES: StaticCell<StackResources<MAX_SOCKETS>> = StaticCell::new();
         RESOURCES.init(StackResources::new())
@@ -104,60 +131,118 @@ async fn main(spawner: Spawner) -> ! {
     let address = stack.config_v4().unwrap().address.address();
     info!("Connect to: {}", address);
 
-    let app = picoserve::Router::new()
+    for task_id in 0..WEB_TASK_POOL_SIZE {
+        spawner.spawn(web_task(task_id, stack).unwrap());
+    }
+
+    loop {
+        Timer::after(Duration::from_secs(3600)).await;
+    }
+}
+
+fn make_app() -> picoserve::Router<impl PathRouter> {
+    picoserve::Router::new()
         .route("/", get_service(File::html(include_str!("../index.html"))))
+        .route("/events", get(|| async { EventStream(StateEvents) }))
         .route(
             "/toggle",
             post(|| async {
-                SIGNAL.signal(LedCommand::Toggle());
-                StatusCode::new(204)
+                STATE.sender().send_modify(|state| {
+                    if let Some(state) = state {
+                        state.on = !state.on;
+                    }
+                });
+                StatusCode::NO_CONTENT
             }),
         )
         .route(
             "/color",
-            post(|body: alloc::string::String| async move {
-                let color = parse_color_post(&body).unwrap_or_default();
-                SIGNAL.signal(LedCommand::SetColor(color));
-                StatusCode::new(204)
+            post(|Form(form): Form<ColorForm>| async move {
+                let color = parse_hex_color(&form.color)
+                    .ok_or((StatusCode::BAD_REQUEST, "Expected color as #rrggbb\n"))?;
+                STATE.sender().send_modify(|state| {
+                    if let Some(state) = state {
+                        state.color = color;
+                    }
+                });
+                Ok::<_, (StatusCode, &'static str)>(StatusCode::NO_CONTENT)
             }),
-        );
+        )
+}
 
-    let config = &picoserve::Config::const_default();
+#[allow(
+    clippy::large_unopt_stack_frames,
+    reason = "connection buffers live in the statically allocated task future"
+)]
+#[embassy_executor::task(pool_size = WEB_TASK_POOL_SIZE)]
+async fn web_task(task_id: usize, stack: Stack<'static>) -> ! {
+    let app = make_app();
     let mut http_buffer = [0; 2048];
     let mut tcp_rx_buffer = [0; 1536];
     let mut tcp_tx_buffer = [0; 1536];
-    picoserve::Server::new(&app, config, &mut http_buffer)
-        .listen_and_serve(1, stack, 80, &mut tcp_rx_buffer, &mut tcp_tx_buffer)
+    picoserve::Server::new(&app, &SERVER_CONFIG, &mut http_buffer)
+        .listen_and_serve(task_id, stack, 80, &mut tcp_rx_buffer, &mut tcp_tx_buffer)
         .await
         .into_never()
 }
 
+#[derive(serde::Deserialize)]
+struct ColorForm {
+    color: alloc::string::String,
+}
+
+/// Streams the LED state to a client: once on connect, then on every change.
+struct StateEvents;
+
+impl EventSource for StateEvents {
+    async fn write_events<W: Write>(self, mut writer: EventWriter<'_, W>) -> Result<(), W::Error> {
+        let Some(mut receiver) = STATE.receiver() else {
+            warn!("No free state receivers for SSE client");
+            return Ok(());
+        };
+        let mut state = receiver.get().await;
+        loop {
+            let RGB8 { r, g, b } = state.color;
+            writer
+                .write_event(
+                    "state",
+                    format_args!(
+                        "{{\"on\":{},\"color\":\"#{:02x}{:02x}{:02x}\"}}",
+                        state.on, r, g, b
+                    ),
+                )
+                .await?;
+            writer.flush().await?;
+
+            state = loop {
+                match select(receiver.changed(), Timer::after(SSE_KEEPALIVE)).await {
+                    Either::First(new_state) => break new_state,
+                    Either::Second(()) => writer.write_keepalive().await?,
+                }
+            };
+        }
+    }
+}
+
 #[embassy_executor::task]
 async fn led_task(mut led: RmtSmartLed) {
-    let mut led_is_on = false;
     const LED_OFF_COLOR: RGB8 = RGB8 { r: 0, g: 0, b: 0 };
-    let mut led_on_color: RGB8 = RGB8 {
-        r: 0xF7,
-        g: 0x4C,
-        b: 0,
-    };
+    let mut receiver = STATE
+        .receiver()
+        .expect("STATE has a receiver reserved for the LED task");
+    let mut state = receiver.get().await;
 
     loop {
-        let cmd = SIGNAL.wait().await;
-        match cmd {
-            LedCommand::Toggle() => {
-                info!("Toggling LED");
-                led_is_on = !led_is_on;
-            }
-            LedCommand::SetColor(led_color) => {
-                led_on_color = led_color;
-            }
-        }
-        let color = match led_is_on {
-            true => led_on_color,
-            false => LED_OFF_COLOR,
-        };
+        let color = if state.on { state.color } else { LED_OFF_COLOR };
         led.write([color].into_iter()).await.ok();
+        state = receiver.changed().await;
+        info!(
+            "LED {} #{:02x}{:02x}{:02x}",
+            if state.on { "on" } else { "off" },
+            state.color.r,
+            state.color.g,
+            state.color.b
+        );
     }
 }
 
@@ -182,10 +267,14 @@ async fn connection_task(mut controller: WifiController<'static>) {
     }
 }
 
-fn parse_color_post(body: &str) -> Result<RGB8, ParseIntError> {
-    let body = body.trim_start_matches("color=%23");
-    let v = u32::from_str_radix(body, 16)?;
-    Ok(RGB8 {
+/// Parses `#rrggbb` (the leading `#` is optional).
+fn parse_hex_color(s: &str) -> Option<RGB8> {
+    let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(hex, 16).ok()?;
+    Some(RGB8 {
         r: (v >> 16) as u8,
         g: (v >> 8) as u8,
         b: v as u8,

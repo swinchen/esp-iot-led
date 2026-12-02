@@ -900,6 +900,7 @@ dependencies = [
  "critical-section",
  "defmt 1.2.0",
  "embassy-executor",
+ "embassy-futures",
  "embassy-net",
  "embassy-sync 0.8.0",
  "embassy-time",
@@ -914,6 +915,7 @@ dependencies = [
  "esp-radio",
  "esp-rtos",
  "picoserve",
+ "serde",
  "smart-leds",
  "static_cell",
 ]

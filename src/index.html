@@ -69,6 +69,31 @@
       border-radius: 8px;
     }
 
+    .status {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 18px;
+    }
+
+    .swatch {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      border: 2px solid #ccc;
+      background: #000;
+      transition: background 0.2s ease;
+    }
+
+    .connection {
+      font-size: 13px;
+      color: #888;
+    }
+
+    .connection.offline {
+      color: #c00;
+    }
+
     .color-button {
       background: #333;
       box-shadow: #111 0px 6px 0px 0px;
@@ -81,13 +106,18 @@
 <body ontouchstart="">
   <div class="container">
 
-    <!-- Existing LED toggle -->
-    <form action="/toggle" method="POST">
+    <!-- Live LED state (updated via Server-Sent Events) -->
+    <div class="status">
+      <div class="swatch" id="swatch"></div>
+      <span>LED is <strong id="ledState">…</strong></span>
+    </div>
+
+    <form id="toggleForm" action="/toggle" method="POST">
       <button type="submit">Toggle LED</button>
     </form>
 
     <!-- Color selection -->
-    <form action="/color" method="POST" class="color-picker">
+    <form id="colorForm" action="/color" method="POST" class="color-picker">
 
       <label for="colorPicker">
         <strong>LED Color</strong>
@@ -97,13 +127,13 @@
         type="color"
         id="colorPicker"
         name="color"
-        value="#ff0000"
+        value="#000000"
       >
 
       <input
         type="text"
         id="hexValue"
-        value="#ff0000"
+        value="#000000"
         maxlength="7"
         pattern="#[0-9a-fA-F]{6}"
         aria-label="Hex color"
@@ -115,20 +145,78 @@
 
     </form>
 
+    <div class="connection offline" id="connection">Connecting…</div>
+
   </div>
 
   <script>
     const picker = document.getElementById("colorPicker");
     const hex = document.getElementById("hexValue");
+    const swatch = document.getElementById("swatch");
+    const ledState = document.getElementById("ledState");
+    const connection = document.getElementById("connection");
+    const HEX_RE = /^#[0-9a-fA-F]{6}$/;
+
+    // Track whether the user is editing so live updates don't clobber input.
+    let editing = false;
 
     picker.addEventListener("input", () => {
+      editing = true;
       hex.value = picker.value;
     });
 
     hex.addEventListener("input", () => {
-      if (/^#[0-9a-fA-F]{6}$/.test(hex.value)) {
+      editing = true;
+      if (HEX_RE.test(hex.value)) {
         picker.value = hex.value;
       }
+    });
+
+    async function post(url, body) {
+      try {
+        const res = await fetch(url, { method: "POST", body });
+        if (!res.ok) {
+          alert(await res.text() || `Request failed (${res.status})`);
+        }
+      } catch (e) {
+        alert("Device unreachable");
+      }
+    }
+
+    document.getElementById("toggleForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      post("/toggle");
+    });
+
+    document.getElementById("colorForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!HEX_RE.test(hex.value)) {
+        alert("Enter a color as #rrggbb");
+        return;
+      }
+      editing = false;
+      post("/color", new URLSearchParams({ color: hex.value }));
+    });
+
+    function applyState({ on, color }) {
+      ledState.textContent = on ? "ON" : "OFF";
+      swatch.style.background = on ? color : "#000";
+      if (!editing) {
+        picker.value = color;
+        hex.value = color;
+      }
+    }
+
+    // EventSource reconnects automatically if the connection drops.
+    const events = new EventSource("/events");
+    events.addEventListener("state", (e) => applyState(JSON.parse(e.data)));
+    events.addEventListener("open", () => {
+      connection.textContent = "Live";
+      connection.classList.remove("offline");
+    });
+    events.addEventListener("error", () => {
+      connection.textContent = "Reconnecting…";
+      connection.classList.add("offline");
     });
   </script>
 </body>
