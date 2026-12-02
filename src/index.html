@@ -1,223 +1,212 @@
-
 <!DOCTYPE html>
 <html>
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<head>
+		<meta charset="UTF-8">
+		<meta name="viewport" content="width=device-width, initial-scale=1.0">
 
-  <style>
-    body {
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      min-height: 100vh;
-      margin: 0;
-      background: #eeeeee;
-      font-family: sans-serif;
-    }
+		<style>
+			body {
+				display: flex;
+				justify-content: center;
+				align-items: center;
+				min-height: 100vh;
+				margin: 0;
+				background: #eeeeee;
+				font-family: sans-serif;
+			}
+			
+			.container {
+				display: flex;
+				flex-direction: column;
+				align-items: center;
+				gap: 25px;
+				padding: 30px;
+				background: white;
+				border-radius: 20px;
+				box-shadow: 0 4px 15px #0002;
+			}
+			
+			button {
+				border: 0;
+				border-radius: 20px;
+				background-color: #f74c00;
+				font-size: 24px;
+				font-weight: 800;
+				color: #ffffff;
+				padding: 20px 40px;
+				transition: all 0.2s ease;
+				box-shadow: #a13101 0px 8px 0px 0px;
+				cursor: pointer;
+			}
+			
+			button:active {
+				box-shadow: #a13101 0px 0px 0px 0px;
+				transform: translateY(8px);
+			}
+			
+			.color-picker {
+				display: flex;
+				flex-direction: column;
+				align-items: center;
+				gap: 12px;
+			}
+			
+			input[type="color"] {
+				width: 100px;
+				height: 65px;
+				border: none;
+				background: none;
+				cursor: pointer;
+			}
+			
+			input[type="text"] {
+				width: 100px;
+				padding: 10px;
+				font-size: 18px;
+				text-align: center;
+				border: 1px solid #ccc;
+				border-radius: 8px;
+			}
+			
+			.status {
+				display: flex;
+				align-items: center;
+				gap: 12px;
+				font-size: 18px;
+			}
+			
+			.swatch {
+				width: 32px;
+				height: 32px;
+				border-radius: 50%;
+				border: 2px solid #ccc;
+				background: #000;
+				transition: background 0.2s ease;
+			}
+			
+			.connection {
+				font-size: 13px;
+				color: #888;
+			}
+			
+			.connection.offline {
+				color: #c00;
+			}
+		</style>
+	</head>
 
-    .container {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 25px;
-      padding: 30px;
-      background: white;
-      border-radius: 20px;
-      box-shadow: 0 4px 15px #0002;
-    }
+	<body ontouchstart="">
+		<div class="container">
 
-    button {
-      border: 0;
-      border-radius: 20px;
-      background-color: #f74c00;
-      font-size: 24px;
-      font-weight: 800;
-      color: #ffffff;
-      padding: 20px 40px;
-      transition: all 0.2s ease;
-      box-shadow: #a13101 0px 8px 0px 0px;
-      cursor: pointer;
-    }
+			<!-- Live LED state (updated via Server-Sent Events) -->
+			<div class="status">
+				<div class="swatch" id="swatch"></div>
+				<span>LED is <strong id="ledState">…</strong></span>
+			</div>
 
-    button:active {
-      box-shadow: #a13101 0px 0px 0px 0px;
-      transform: translateY(8px);
-    }
+			<form id="toggleForm" action="/toggle" method="POST">
+				<button type="submit">Toggle LED</button>
+			</form>
 
-    .color-picker {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 12px;
-    }
+			<!-- Color selection -->
+			<form id="colorForm" action="/color" method="POST" class="color-picker">
 
-    input[type="color"] {
-      width: 100px;
-      height: 65px;
-      border: none;
-      background: none;
-      cursor: pointer;
-    }
+				<label for="colorPicker">
+					<strong>LED Color</strong>
+				</label>
 
-    input[type="text"] {
-      width: 100px;
-      padding: 10px;
-      font-size: 18px;
-      text-align: center;
-      border: 1px solid #ccc;
-      border-radius: 8px;
-    }
+				<input type="color"
+				       id="colorPicker"
+				       name="color"
+				       value="#000000"
+				>
 
-    .status {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      font-size: 18px;
-    }
+				<input type="text"
+				       id="hexValue"
+				       value="#000000"
+				       maxlength="7"
+				       pattern="#[0-9a-fA-F]{6}"
+				       aria-label="Hex color"
+				>
+			</form>
 
-    .swatch {
-      width: 32px;
-      height: 32px;
-      border-radius: 50%;
-      border: 2px solid #ccc;
-      background: #000;
-      transition: background 0.2s ease;
-    }
+			<div class="connection offline" id="connection">Connecting…</div>
+		</div>
 
-    .connection {
-      font-size: 13px;
-      color: #888;
-    }
+		<script>
+			const picker = document.getElementById("colorPicker");
+			const hex = document.getElementById("hexValue");
+			const swatch = document.getElementById("swatch");
+			const ledState = document.getElementById("ledState");
+			const connection = document.getElementById("connection");
+			const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 
-    .connection.offline {
-      color: #c00;
-    }
+			// Track whether the user is editing so live updates don't clobber input.
+			let editing = false;
+			let colorTimer;
 
-    .color-button {
-      background: #333;
-      box-shadow: #111 0px 6px 0px 0px;
-      font-size: 18px;
-      padding: 14px 25px;
-    }
-  </style>
-</head>
+			async function setColor(color) {
+				clearTimeout(colorTimer);
 
-<body ontouchstart="">
-  <div class="container">
+				colorTimer = setTimeout(async () => {
+					await post("/color", new URLSearchParams({
+						color: color
+					}));
+			}, 150);
+	}
 
-    <!-- Live LED state (updated via Server-Sent Events) -->
-    <div class="status">
-      <div class="swatch" id="swatch"></div>
-      <span>LED is <strong id="ledState">…</strong></span>
-    </div>
+	picker.addEventListener("input", () => {
+		editing = true;
+		hex.value = picker.value;
 
-    <form id="toggleForm" action="/toggle" method="POST">
-      <button type="submit">Toggle LED</button>
-    </form>
+		setColor(picker.value);
+	});
 
-    <!-- Color selection -->
-    <form id="colorForm" action="/color" method="POST" class="color-picker">
+hex.addEventListener("input", () => {
+	editing = true;
 
-      <label for="colorPicker">
-        <strong>LED Color</strong>
-      </label>
+	if (HEX_RE.test(hex.value)) {
+		picker.value = hex.value;
+		setColor(hex.value);
+	}
+});
 
-      <input
-        type="color"
-        id="colorPicker"
-        name="color"
-        value="#000000"
-      >
+async function post(url, body) {
+	try {
+		const res = await fetch(url, { method: "POST", body });
+		if (!res.ok) {
+			alert(await res.text() || `Request failed (${res.status})`);
+		}
+	} catch (e) {
+		alert("Device unreachable");
+	}
+}
 
-      <input
-        type="text"
-        id="hexValue"
-        value="#000000"
-        maxlength="7"
-        pattern="#[0-9a-fA-F]{6}"
-        aria-label="Hex color"
-      >
+document.getElementById("toggleForm").addEventListener("submit", (e) => {
+	e.preventDefault();
+	post("/toggle");
+});
 
-      <button type="submit" class="color-button">
-        Set Color
-      </button>
+function applyState({ on, color }) {
+	ledState.textContent = on ? "ON" : "OFF";
+	swatch.style.background = on ? color : "#000";
+	if (!editing) {
+		picker.value = color;
+		hex.value = color;
+	}
+}
 
-    </form>
-
-    <div class="connection offline" id="connection">Connecting…</div>
-
-  </div>
-
-  <script>
-    const picker = document.getElementById("colorPicker");
-    const hex = document.getElementById("hexValue");
-    const swatch = document.getElementById("swatch");
-    const ledState = document.getElementById("ledState");
-    const connection = document.getElementById("connection");
-    const HEX_RE = /^#[0-9a-fA-F]{6}$/;
-
-    // Track whether the user is editing so live updates don't clobber input.
-    let editing = false;
-
-    picker.addEventListener("input", () => {
-      editing = true;
-      hex.value = picker.value;
-    });
-
-    hex.addEventListener("input", () => {
-      editing = true;
-      if (HEX_RE.test(hex.value)) {
-        picker.value = hex.value;
-      }
-    });
-
-    async function post(url, body) {
-      try {
-        const res = await fetch(url, { method: "POST", body });
-        if (!res.ok) {
-          alert(await res.text() || `Request failed (${res.status})`);
-        }
-      } catch (e) {
-        alert("Device unreachable");
-      }
-    }
-
-    document.getElementById("toggleForm").addEventListener("submit", (e) => {
-      e.preventDefault();
-      post("/toggle");
-    });
-
-    document.getElementById("colorForm").addEventListener("submit", (e) => {
-      e.preventDefault();
-      if (!HEX_RE.test(hex.value)) {
-        alert("Enter a color as #rrggbb");
-        return;
-      }
-      editing = false;
-      post("/color", new URLSearchParams({ color: hex.value }));
-    });
-
-    function applyState({ on, color }) {
-      ledState.textContent = on ? "ON" : "OFF";
-      swatch.style.background = on ? color : "#000";
-      if (!editing) {
-        picker.value = color;
-        hex.value = color;
-      }
-    }
-
-    // EventSource reconnects automatically if the connection drops.
-    const events = new EventSource("/events");
-    events.addEventListener("state", (e) => applyState(JSON.parse(e.data)));
-    events.addEventListener("open", () => {
-      connection.textContent = "Live";
-      connection.classList.remove("offline");
-    });
-    events.addEventListener("error", () => {
-      connection.textContent = "Reconnecting…";
-      connection.classList.add("offline");
-    });
-  </script>
-</body>
+// EventSource reconnects automatically if the connection drops.
+const events = new EventSource("/events");
+events.addEventListener("state", (e) => applyState(JSON.parse(e.data)));
+events.addEventListener("open", () => {
+	connection.textContent = "Live";
+	connection.classList.remove("offline");
+});
+events.addEventListener("error", () => {
+	connection.textContent = "Reconnecting…";
+	connection.classList.add("offline");
+});
+		</script>
+	</body>
 </html>
